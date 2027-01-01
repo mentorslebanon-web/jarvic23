@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == 'alkhawarizmiagency@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSafeUrl(u) {
+      return u is string && u.size() <= 500 && (u.size() == 0 || u.matches('^https?://.*'));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidPrivateProfile(data, uid) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'email', 'city', 'stage', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'displayName', 'email', 'city', 'stage', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == uid && isValidId(data.ownerId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254 && data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && data.city is string && data.city.size() <= 80
+        && data.stage is string && data.stage in ['idea', 'mvp', 'revenue', 'investor', 'partner']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedOpportunity(data, uid) {
+      return data.keys().hasAll(['ownerId', 'oppId', 'title', 'group', 'deadline', 'url', 'note', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'oppId', 'title', 'group', 'deadline', 'url', 'note', 'status', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == uid && isValidId(data.ownerId)
+        && data.oppId is string && isValidId(data.oppId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.group is string && data.group.size() <= 40
+        && data.deadline is string && data.deadline.size() <= 40
+        && isSafeUrl(data.url)
+        && data.note is string && data.note.size() <= 1000
+        && data.status is string && data.status in ['watching', 'applying', 'submitted', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isTag(tags, idx) {
+      return tags.size() <= idx || (tags[idx] is string && tags[idx].size() <= 40);
+    }
+
+    function isValidTagList(tags) {
+      return tags is list && tags.size() <= 10
+        && isTag(tags, 0) && isTag(tags, 1) && isTag(tags, 2) && isTag(tags, 3) && isTag(tags, 4)
+        && isTag(tags, 5) && isTag(tags, 6) && isTag(tags, 7) && isTag(tags, 8) && isTag(tags, 9);
+    }
+
+    function isValidFounderNote(data, uid) {
+      return data.keys().hasAll(['ownerId', 'title', 'body', 'tags', 'done', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'body', 'tags', 'done', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == uid && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.body is string && data.body.size() <= 4000
+        && isValidTagList(data.tags)
+        && data.done is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicOpportunity(data) {
+      return data.keys().hasAll(['oppId', 'title', 'group', 'deadline', 'summary', 'url', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['oppId', 'title', 'group', 'deadline', 'summary', 'url', 'createdAt', 'updatedAt'])
+        && data.oppId is string && isValidId(data.oppId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.group is string && data.group.size() <= 40
+        && data.deadline is string && data.deadline.size() <= 40
+        && data.summary is string && data.summary.size() <= 1000
+        && isSafeUrl(data.url)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Trusted admin marker collection (read own only, no client writes)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Isolated private PII profile (strict owner-only access)
+    match /users/{uid}/private/profile {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidPrivateProfile(incoming(), uid)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidPrivateProfile(incoming(), uid)
+        && incoming().email == request.auth.token.email
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'city', 'stage', 'updatedAt']);
+      allow delete: if isValidId(uid) && isOwner(uid);
+    }
+
+    // User's saved Opportunity Exchange bookmarks (strict owner-only access)
+    match /users/{uid}/savedOpportunities/{itemId} {
+      allow get: if isValidId(uid) && isValidId(itemId) && isOwner(uid) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow list: if isOwner(uid) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidId(itemId)
+        && isValidSavedOpportunity(incoming(), uid)
+        && incoming().oppId == itemId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidId(itemId)
+        && isValidSavedOpportunity(incoming(), uid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().oppId == existing().oppId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'archived'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'status', 'title', 'deadline', 'url', 'group', 'updatedAt']);
+      allow delete: if isValidId(uid) && isValidId(itemId) && isOwner(uid);
+    }
+
+    // User's private founder notes (strict owner-only access)
+    match /users/{uid}/notes/{noteId} {
+      allow get: if isValidId(uid) && isValidId(noteId) && isOwner(uid) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow list: if isOwner(uid) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidId(noteId)
+        && isValidFounderNote(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidId(noteId)
+        && isValidFounderNote(incoming(), uid)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'tags', 'done', 'updatedAt']);
+      allow delete: if isValidId(uid) && isValidId(noteId) && isOwner(uid);
+    }
+
+    // Public curated highlights (read-only bounded queries for visitors, admin-only writes)
+    match /publicOpportunities/{oppId} {
+      allow get: if isValidId(oppId);
+      allow list: if request.query.limit != null && request.query.limit <= 100;
+      allow create: if isAdmin()
+        && isValidId(oppId)
+        && isValidPublicOpportunity(incoming())
+        && incoming().oppId == oppId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(oppId)
+        && isValidPublicOpportunity(incoming())
+        && incoming().oppId == existing().oppId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'group', 'deadline', 'summary', 'url', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(oppId);
+    }
+  }
+}
